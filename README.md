@@ -1,25 +1,25 @@
 # Document Forgery / Tamper Detection
 
+> [!WARNING]
+> This project does not work from a fresh clone yet.
+> Training cannot start because `data/generate_dataset.py` is missing.
+> No trained model is included either, so `/predict` answers with error 503.
+
 Maps directly to HyperVerge's Forgery Check product — detects Photoshopped, copy-move, spliced, and GenAI-manipulated ID-card images using **spatial CNNs**, **frequency-domain CNNs (FFT/DCT)**, and **Error Level Analysis (ELA)**.
 
 ## Architecture
 
-```
-┌──────────────┐     ┌───────────────┐     ┌─────────────────┐
-│  Input Image │────▶│  Spatial CNN  │────▶│  Tamper Heatmap │
-│  (ID Card)   │     │  (U-Net)      │     │                 │
-└──────────────┘     └───────────────┘     └─────────────────┘
-         │                                        ▲
-         │            ┌───────────────┐           │
-         └───────────▶│  Freq. CNN    │───────────┘
-                      │  (FFT + DCT)  │
-                      └───────────────┘
-         │
-         ▼
-┌──────────────────┐
-│  Error Level     │──▶ ELA residual map
-│  Analysis (ELA)  │
-└──────────────────┘
+```mermaid
+flowchart TD
+    card["Photo of an ID card"] --> spatial["Spatial CNN<br/>U-Net, looks at edges and light"]
+    card --> freq["Frequency CNN<br/>FFT and DCT patterns"]
+    card --> ela["Error Level Analysis<br/>JPEG re-compression"]
+    spatial --> combined["Combined model<br/>average of both"]
+    freq --> combined
+    combined --> heat["Tamper heatmap and probability"]
+    ela --> residual["ELA residual map"]
+    heat --> answer["API answer"]
+    residual --> answer
 ```
 
 ## Project Structure
@@ -27,7 +27,7 @@ Maps directly to HyperVerge's Forgery Check product — detects Photoshopped, co
 ```
 document-forgery-detection/
 ├── data/
-│   └── generate_dataset.py    # Synthetic ID-card + forgery generator
+│   └── generate_dataset.py    # Synthetic ID-card + forgery generator (not in the repository yet)
 ├── models/
 │   ├── cnn_model.py           # Spatial-domain CNN (U-Net)
 │   └── frequency_cnn.py       # Frequency-domain CNN (FFT + DCT)
@@ -69,6 +69,9 @@ Options:
 - `--num-train` — training samples (default: 4000)
 - `--num-val` — validation samples (default: 1000)
 - `--models` — which models to train: `spatial`, `frequency`, `combined` (default: all)
+
+> **Training does not work from a fresh clone yet.**
+> `training/train.py` needs `data/generate_dataset.py`, and that file is missing because `.gitignore` leaves out the whole `data/` folder.
 
 ## Inference API
 
@@ -136,6 +139,19 @@ JPEG re-compression at a known quality reveals tampered regions. The ELA module:
 - Computes pixel-wise absolute difference
 - Normalizes and colorizes the residual map
 - Tampered regions show higher residual values
+
+## Test it
+
+There are no automated tests yet.
+After training, start the server and check the two addresses below.
+`/health` should answer, and `/models` should list the models that were loaded.
+
+```bash
+curl http://localhost:8000/health
+curl http://localhost:8000/models
+```
+
+Without trained weights the server starts, but `/predict` answers with error 503 and asks you to train first.
 
 ## Jupyter Demo
 
