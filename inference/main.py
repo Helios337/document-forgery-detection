@@ -3,21 +3,17 @@ FastAPI inference server for document forgery detection.
 Supports individual predictions and batch analysis with ELA visualization.
 """
 
-import io
 import base64
-import json
 import sys
 from pathlib import Path
-from typing import Optional, List
-from PIL import Image
+from typing import List
 
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException
-from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -122,10 +118,37 @@ def numpy_to_base64(image: np.ndarray) -> str:
 def read_image_from_bytes(data: bytes) -> np.ndarray:
     """Read image from bytes and return RGB numpy array."""
     nparr = np.frombuffer(data, np.uint8)
-    image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+    image = cv2.imdecode(nparr, cv2.IMREAD_COLOR) if len(nparr) else None
     if image is None:
-        raise ValueError("Could not decode image")
+        raise HTTPException(400, "The file is not an image that can be read")
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+def find_regions(heatmap: np.ndarray, threshold: float = 0.5) -> List[dict]:
+    """
+    Boxes around the areas that look edited, most suspicious first.
+    Coordinates are pixels of the uploaded image, counted from its top left corner.
+    """
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((heatmap > threshold).astype(np.uint8))
+    smallest = heatmap.size / 1000  # skip specks of less than 0.1% of the image
+    regions = [
+        {
+            "x": int(x), "y": int(y), "width": int(width), "height": int(height),
+            "probability": round(float(heatmap[labels == number].max()), 4),
+        }
+        for number, (x, y, width, height, area) in enumerate(stats)
+        if number > 0 and area >= smallest  # number 0 is the background
+    ]
+    return sorted(regions, key=lambda region: -region["probability"])
+
+
+def pick_model(model_name: str) -> torch.nn.Module:
+    """Return a loaded model, or explain to the caller why there is none."""
+    if not models:
+        raise HTTPException(503, "No models loaded. Train models first with `python training/train.py`")
+    if model_name not in models:
+        raise HTTPException(400, f"Model '{model_name}' not found. Available: {list(models.keys())}")
+    return models[model_name]
 
 
 # ---------------------------------------------------------------------------
@@ -134,32 +157,8 @@ def read_image_from_bytes(data: bytes) -> np.ndarray:
 
 @app.get("/", response_class=HTMLResponse)
 def root():
-    return """
-    <html>
-    <head>
-        <title>Document Forgery Detection API</title>
-        <style>
-            body { font-family: -apple-system, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; }
-            pre { background: #f4f4f4; padding: 12px; border-radius: 6px; }
-            code { background: #eee; padding: 2px 6px; border-radius: 3px; }
-        </style>
-    </head>
-    <body>
-        <h1>Document Forgery Detection API</h1>
-        <p>Upload an ID-card image to detect tampered regions.</p>
-        <h2>Endpoints</h2>
-        <ul>
-            <li><code>POST /predict</code> — Predict forgery heatmap + ELA</li>
-            <li><code>POST /predict/batch</code> — Batch prediction (up to 5 images)</li>
-            <li><code>GET /models</code> — List available models</li>
-            <li><code>GET /health</code> — Health check</li>
-            <li><code>GET /docs</code> — API documentation (Swagger)</li>
-        </ul>
-        <h2>Quick test</h2>
-        <pre>curl -X POST -F "file=@id_card.jpg" http://localhost:8000/predict</pre>
-    </body>
-    </html>
-    """
+    """A page for checking one card by hand."""
+    return (Path(__file__).parent / "index.html").read_text(encoding="utf-8")
 
 
 @app.get("/health")
@@ -179,9 +178,20 @@ def list_models():
     }
 
 
+class Region(BaseModel):
+    x: int
+    y: int
+    width: int
+    height: int
+    probability: float
+
+
 class PredictResponse(BaseModel):
     is_forged: bool
     forgery_probability: float
+    suspicious_regions: List[Region]
+    image_width: int
+    image_height: int
     tamper_heatmap: str  # base64
     ela_heatmap: str  # base64
     ela_overlay: str  # base64
@@ -201,12 +211,7 @@ async def predict(
     """
     start = cv2.getTickCount()
 
-    if not models:
-        raise HTTPException(503, "No models loaded. Train models first with `python training/train.py`")
-
-    if model_name not in models:
-        available = list(models.keys())
-        raise HTTPException(400, f"Model '{model_name}' not found. Available: {available}")
+    model = pick_model(model_name)
 
     # Read image
     contents = await file.read()
@@ -216,7 +221,6 @@ async def predict(
     input_tensor = preprocess_image(image)
 
     # Predict
-    model = models[model_name]
     with torch.no_grad():
         pred = model(input_tensor)
 
@@ -225,7 +229,6 @@ async def predict(
     heatmap_resized = cv2.resize(heatmap, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_LINEAR)
 
     # Compute ELA
-    ela_map = ela.compute(image)
     ela_colored = ela.compute_colored(image)
     ela_overlay = ela.compute_heatmap_overlay(image)
 
@@ -253,6 +256,9 @@ async def predict(
     return PredictResponse(
         is_forged=is_forged,
         forgery_probability=round(forgery_prob, 4),
+        suspicious_regions=find_regions(heatmap_resized),
+        image_width=image.shape[1],
+        image_height=image.shape[0],
         tamper_heatmap=numpy_to_base64(tamper_overlay),
         ela_heatmap=numpy_to_base64(ela_colored),
         ela_overlay=numpy_to_base64(ela_overlay),
@@ -270,6 +276,7 @@ async def predict_batch(
     """Batch prediction for up to 5 images."""
     if len(files) > 5:
         raise HTTPException(400, "Maximum 5 files per batch")
+    model = pick_model(model_name)
 
     results = []
     for file in files:
@@ -277,7 +284,6 @@ async def predict_batch(
         image = read_image_from_bytes(contents)
         input_tensor = preprocess_image(image)
 
-        model = models.get(model_name, list(models.values())[0])
         with torch.no_grad():
             pred = model(input_tensor)
 
@@ -288,6 +294,7 @@ async def predict_batch(
             "filename": file.filename,
             "is_forged": bool(heatmap_resized.max() > 0.5),
             "forgery_probability": round(float(heatmap_resized.max()), 4),
+            "suspicious_regions": find_regions(heatmap_resized),
         })
 
     return {"results": results, "model": model_name}

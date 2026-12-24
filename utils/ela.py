@@ -38,8 +38,8 @@ class ErrorLevelAnalysis:
         if image.dtype != np.uint8:
             image = (image * 255).astype(np.uint8) if image.max() <= 1.0 else image.astype(np.uint8)
 
-        # Encode to JPEG and decode back at the specified quality
-        pil_img = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_RGB2BGR) if image.shape[-1] == 3 else image)
+        # Encode to JPEG and decode back at the specified quality. PIL works in RGB, like the input.
+        pil_img = Image.fromarray(image)
 
         buffer = io.BytesIO()
         pil_img.save(buffer, format='JPEG', quality=self.quality)
