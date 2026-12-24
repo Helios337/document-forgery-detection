@@ -7,8 +7,7 @@ Forgery types: copy-move, splicing, inpainting, text manipulation.
 import cv2
 import numpy as np
 import random
-from typing import Tuple, Optional, Dict, List
-from skimage import draw, transform
+from typing import Tuple, Optional, Dict
 
 
 class ForgeryGenerator:
@@ -19,7 +18,6 @@ class ForgeryGenerator:
 
     def __init__(self, seed: Optional[int] = None):
         self.rng = random.Random(seed)
-        np_rng = np.random.RandomState(seed)
 
     def _random_polygon(self, h: int, w: int, min_radius: int = 20) -> np.ndarray:
         """Generate a random polygon within image bounds."""

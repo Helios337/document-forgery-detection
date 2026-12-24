@@ -10,8 +10,10 @@ venv/
 .venv/
 env/
 
-# Data
-data/
+# Data (the generator script itself is part of the project)
+/data/*
+!/data/__init__.py
+!/data/generate_dataset.py
 sample_data/
 
 # Checkpoints and logs

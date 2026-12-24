@@ -42,6 +42,8 @@ class DCTFeatureExtractor(nn.Module):
     def __init__(self, block_size: int = 8):
         super().__init__()
         self.block_size = block_size
+        # Fixed numbers, not weights, so they are left out of saved checkpoints.
+        self.register_buffer('dct_filters', self._create_dct_basis(block_size), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -61,7 +63,7 @@ class DCTFeatureExtractor(nn.Module):
         _, _, Hp, Wp = x.shape
 
         # Create DCT basis as convolution filters — one set of N*N filters
-        dct_filters = self._create_dct_basis(N, x.device, x.dtype)  # (N*N, 1, N, N)
+        dct_filters = self.dct_filters.to(x.dtype)  # (N*N, 1, N, N)
 
         # Reshape input: (B, C, H, W) -> (B*C, 1, H, W) — each channel processed independently
         x_reshaped = x.view(B * C, 1, Hp, Wp)
@@ -75,21 +77,15 @@ class DCTFeatureExtractor(nn.Module):
 
         return dct_coeffs
 
-    def _create_dct_basis(self, N: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        """Create DCT basis functions as convolution kernels."""
-        basis = torch.zeros(N * N, 1, N, N, device=device, dtype=dtype)
-        for i in range(N):
-            for j in range(N):
-                kernel = torch.zeros(N, N, device=device, dtype=dtype)
-                for u in range(N):
-                    for v in range(N):
-                        cu = 1.0 / np.sqrt(N) if u == 0 else np.sqrt(2.0 / N)
-                        cv = 1.0 / np.sqrt(N) if v == 0 else np.sqrt(2.0 / N)
-                        kernel[u, v] = cu * cv * \
-                            np.cos((2 * i + 1) * u * np.pi / (2 * N)) * \
-                            np.cos((2 * j + 1) * v * np.pi / (2 * N))
-                basis[i * N + j, 0] = kernel
-        return basis
+    @staticmethod
+    def _create_dct_basis(N: int) -> torch.Tensor:
+        """DCT basis functions as convolution kernels: one N x N pattern per frequency pair."""
+        position = np.arange(N)
+        frequency = position[:, None]
+        waves = np.cos((2 * position + 1) * frequency * np.pi / (2 * N))
+        waves *= np.where(frequency == 0, np.sqrt(1.0 / N), np.sqrt(2.0 / N))
+        basis = np.einsum('iu,jv->ijuv', waves, waves).reshape(N * N, 1, N, N)
+        return torch.from_numpy(basis.astype(np.float32))
 
 
 class FrequencyForgeryCNN(nn.Module):

@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Document forgery detection</title>
+<style>
+  :root { color-scheme: light; --ink: #1b1f24; --muted: #5b6470; --line: #d9dee4; --bad: #b3261e; --good: #1a6b3c; --accent: #1f4fbf; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f6f7f9; color: var(--ink); font: 16px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { margin: 0 0 4px; font-size: 28px; line-height: 1.25; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  form { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; margin: 28px 0; padding: 20px; background: #fff; border: 1px solid var(--line); border-radius: 10px; }
+  label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; }
+  label.file { flex: 1 1 260px; min-width: 0; }
+  input, select, button { height: 42px; font: inherit; font-weight: 400; border-radius: 6px; }
+  input, select { width: 100%; padding: 0 10px; border: 1px solid #aab3be; background: #fff; }
+  input[type=file] { padding: 7px 10px; }
+  button { padding: 0 20px; border: 0; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button:disabled { background: #8a94a1; cursor: default; }
+  :focus-visible { outline: 3px solid #8fb0ff; outline-offset: 2px; }
+  #verdict { font-size: 22px; font-weight: 700; }
+  #verdict.bad, #message { color: var(--bad); }
+  #verdict.good { color: var(--good); }
+  .pictures { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 20px; margin-top: 20px; }
+  figure { margin: 0; }
+  figure img, .boxes { display: block; width: 100%; height: auto; border-radius: 6px; }
+  .frame { position: relative; }
+  .boxes { position: absolute; inset: 0; height: 100%; }
+  .boxes rect { fill: none; stroke: #e0261b; stroke-width: 2; vector-effect: non-scaling-stroke; }
+  figcaption { margin-top: 8px; font-size: 14px; color: var(--muted); }
+  figcaption b { display: block; color: var(--ink); }
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); }
+  a { color: var(--accent); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Has this card been edited?</h1>
+  <p class="muted">Choose a photo of an ID card. The picture is not saved.</p>
+
+  <form id="form">
+    <label class="file">Picture of the card
+      <input id="file" type="file" accept="image/*" required>
+    </label>
+    <label>Model
+      <select id="model">
+        <option value="combined">Both together</option>
+        <option value="spatial_cnn">Edges and light</option>
+        <option value="frequency_cnn">Frequency patterns</option>
+      </select>
+    </label>
+    <button id="send">Check the card</button>
+  </form>
+
+  <p id="message" role="alert" hidden></p>
+
+  <section id="result" aria-live="polite" hidden>
+    <p id="verdict"></p>
+    <p id="detail" class="muted"></p>
+    <div class="pictures">
+      <figure>
+        <div class="frame"><img id="original" alt="The card you chose"><svg id="boxes" class="boxes" preserveAspectRatio="none" aria-hidden="true"></svg></div>
+        <figcaption><b>Your card</b>Red boxes show the areas that look edited.</figcaption>
+      </figure>
+      <figure>
+        <img id="heatmap" alt="The card with the model's heatmap on top">
+        <figcaption><b>Heatmap</b>Red is where the model is most sure. Blue is where it sees nothing.</figcaption>
+      </figure>
+      <figure>
+        <img id="ela" alt="The error level analysis of the card">
+        <figcaption><b>Error level analysis</b>What changes most when the picture is saved again. Text is always bright here.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <footer>The models learned from computer-drawn cards, so treat an answer about a real card as a hint, not as proof. Programs can use the <a href="/docs">API</a>.</footer>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const percent = x => (100 * x).toFixed(0) + '%';
+
+  function show(answer) {
+    const count = answer.suspicious_regions.length;
+    $('verdict').textContent = answer.is_forged ? 'This card looks edited' : 'No sign of editing found';
+    $('verdict').className = answer.is_forged ? 'bad' : 'good';
+    $('detail').textContent = `The most suspicious point scores ${percent(answer.forgery_probability)}. ` +
+      (count ? `${count} ${count === 1 ? 'area stands' : 'areas stand'} out.` : 'Above 50% counts as edited.');
+    for (const [id, field] of [['original', 'original_image'], ['heatmap', 'tamper_heatmap'], ['ela', 'ela_heatmap']])
+      $(id).src = 'data:image/png;base64,' + answer[field];
+    $('boxes').setAttribute('viewBox', `0 0 ${answer.image_width} ${answer.image_height}`);
+    $('boxes').replaceChildren(...answer.suspicious_regions.map(region => {
+      const box = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+      for (const side of ['x', 'y', 'width', 'height']) box.setAttribute(side, region[side]);
+      return box;
+    }));
+    $('result').hidden = false;
+  }
+
+  $('form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const body = new FormData();
+    body.append('file', $('file').files[0]);
+    body.append('model_name', $('model').value);
+    $('message').hidden = $('result').hidden = true;
+    $('send').disabled = true;
+    $('send').textContent = 'Checking...';
+    try {
+      const response = await fetch('/predict', { method: 'POST', body });
+      const answer = await response.json();
+      if (!response.ok) throw new Error(typeof answer.detail === 'string' ? answer.detail : 'The server could not check this picture.');
+      show(answer);
+    } catch (error) {
+      $('message').textContent = error instanceof TypeError ? 'The server does not answer. Is it still running?' : error.message;
+      $('message').hidden = false;
+    } finally {
+      $('send').disabled = false;
+      $('send').textContent = 'Check the card';
+    }
+  });
+</script>
+</body>
+</html>

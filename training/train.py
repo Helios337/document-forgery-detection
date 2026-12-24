@@ -3,25 +3,35 @@ Training pipeline for forgery detection models.
 Supports spatial CNN, frequency CNN, and combined model.
 """
 
-import os
 import sys
 import json
 import time
-import numpy as np
 from pathlib import Path
-from datetime import datetime
 
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 from torch.cuda.amp import GradScaler, autocast
 
 # Add parent to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from models import SpatialForgeryCNN, FrequencyForgeryCNN, CombinedForgeryModel
-from data.generate_dataset import ForgeryDataset
+from data.generate_dataset import create_dataloaders
+
+# The server loads models from this folder, wherever training was started from.
+DEFAULT_SAVE_DIR = ROOT / 'checkpoints'
+
+
+def pick_device() -> torch.device:
+    """The fastest device this computer has."""
+    if torch.cuda.is_available():
+        return torch.device('cuda')
+    if torch.backends.mps.is_available():
+        return torch.device('mps')
+    return torch.device('cpu')
 
 
 class DiceLoss(nn.Module):
@@ -61,7 +71,7 @@ class Trainer:
         self.model_name = model_name
 
         if device == 'auto':
-            self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            self.device = pick_device()
         else:
             self.device = torch.device(device)
 
@@ -88,7 +98,8 @@ class Trainer:
             if self.scaler:
                 with autocast():
                     preds = self.model(images)
-                    loss = self.criterion(preds, masks)
+                # BCELoss refuses to run in half precision, so the loss stays outside autocast.
+                loss = self.criterion(preds.float(), masks)
                 self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
@@ -139,10 +150,10 @@ class Trainer:
         }
 
     def train(self, train_loader: DataLoader, val_loader: DataLoader,
-              epochs: int = 30, save_dir: str = 'checkpoints'):
+              epochs: int = 30, save_dir: str = str(DEFAULT_SAVE_DIR)):
         """Full training loop."""
         save_dir = Path(save_dir)
-        save_dir.mkdir(exist_ok=True)
+        save_dir.mkdir(parents=True, exist_ok=True)
 
         best_val_loss = float('inf')
         best_model_path = save_dir / f'{self.model_name}_best.pth'
@@ -199,7 +210,7 @@ class Trainer:
             json.dump(self.history, f, indent=2)
 
         print("-" * 60)
-        print(f"Training complete!")
+        print("Training complete!")
         print(f"Best model: {best_model_path}")
         print(f"Final model: {final_path}")
         print(f"History: {history_path}")
@@ -217,18 +228,20 @@ def main():
     parser.add_argument('--lr', type=float, default=1e-3, help='Learning rate')
     parser.add_argument('--num-train', type=int, default=4000, help='Train samples')
     parser.add_argument('--num-val', type=int, default=1000, help='Val samples')
-    parser.add_argument('--save-dir', type=str, default='checkpoints', help='Save directory')
+    parser.add_argument('--num-workers', type=int, default=4, help='Processes that prepare images')
+    parser.add_argument('--device', type=str, default='auto', help='auto, cuda, mps or cpu')
+    parser.add_argument('--save-dir', type=str, default=str(DEFAULT_SAVE_DIR), help='Save directory')
     parser.add_argument('--models', nargs='+', default=['spatial', 'frequency', 'combined'],
                         help='Models to train')
     args = parser.parse_args()
 
     # Create dataloaders
-    from data.generate_dataset import create_dataloaders
     train_loader, val_loader = create_dataloaders(
         batch_size=args.batch_size,
         image_size=(args.image_size, args.image_size),
         num_train=args.num_train,
         num_val=args.num_val,
+        num_workers=args.num_workers,
     )
 
     models_to_train = []
@@ -257,6 +270,7 @@ def main():
 
         trainer = Trainer(
             model=model,
+            device=args.device,
             learning_rate=args.lr,
             model_name=name,
         )
